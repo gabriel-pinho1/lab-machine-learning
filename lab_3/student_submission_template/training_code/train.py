@@ -276,4 +276,4 @@ def main():
 if __name__ == "__main__":
   main()
 
-# python train_blend.py --data ../../data/classification_task1_train.csv --output ../best_model/model_blend.pkl 
+# python train.py --data ../../data/classification_task1_train.csv --output ../best_model/model.pkl 
