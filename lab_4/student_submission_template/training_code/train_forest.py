@@ -216,8 +216,14 @@ def main() -> None:
         "random_state" :random_state,
         }
 
-    #log_experiment(model_type="RandomForestClassifier", preprocessing_tag=PREPROCESSING_TAG, val_bacc=mean_best, best_params=best_hyperparams,)
 
+
+    log_experiment(
+        model_type="RandomForestClassifier",
+        preprocessing_tag=PREPROCESSING_TAG,
+        val_bacc=mean_best,
+        best_params=best_hyperparams,
+    )
 
 if __name__ == "__main__":
     main()

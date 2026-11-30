@@ -75,7 +75,7 @@ def log_experiment(
     
     model_type: str,
     preprocessing_tag: str,
-    val_balanced_acuracy: float,
+    val_bacc: float,
     best_params: dict,
     registry_path: str | Path = DEFAULT_REGISTRY_PATH,
 ) -> None:
@@ -87,7 +87,7 @@ def log_experiment(
         "timestamp",
         "model_type",
         "preprocessing_pipeline",
-        "val_roc_auc",
+        "val_bacc",
         "best_hyperparameters",
     ]
 
