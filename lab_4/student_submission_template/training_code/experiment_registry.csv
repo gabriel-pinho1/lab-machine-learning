@@ -1,1 +1,2 @@
 2026-11-30 15:07:07,RandomForestClassifier,drop CHL + drop CHL_uncertainty + drop Year + drop Day + Replace Cluster + Replace Season,0.2981,"{'n_estimators': 700, 'class_weight': 'balanced', 'criterion': 'gini', 'max_depth': 3, 'min_samples_split': 2, 'min_samples_leaf': 1, 'max_features': 'sqrt', 'random_state': 42}"
+2026-11-30 16:00:16,LogisticRegressor,Drop CHL + drop Year + drop Day +Drop YDOY drop Season + replace Month + replace cluster + spline fitting sst,0.3232,"{'penalty': 'l2', 'solver': 'lbfgs', 'C': np.float64(0.0017012542798525892), 'class_weight': 'balanced'}"

@@ -69,7 +69,7 @@ def main():
 
     df = read_table("../../data/classification_task1_train.csv")
     #df = periodic_doy_spline(df, n_knots=5)
-    df = phys_splines(df)
+    #df = phys_splines(df)
     df = month_sine(df)
     df = trimester_sine(df)
     #df = SST_UI_SST_Square(df)
