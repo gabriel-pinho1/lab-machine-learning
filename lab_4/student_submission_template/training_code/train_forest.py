@@ -30,20 +30,12 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
         "CHL", "DIATO", "DINO", "HAPTO", "GREEN",
         "PROKAR", "PROCHLO", "MICRO", "NANO", "PICO"
     )
-    for var in ["CHL", "DIATO", "DINO", "MICRO", "NANO", "PICO"]:
-        lag_cols = [
-            c for c in df.columns
-            if c.startswith(f"{var}_lag") and "uncertainty" not in c
-        ]
-        if lag_cols:
-            df[f"{var}_lag_mean"] = df[lag_cols].mean(axis=1, skipna=True)
-            df[f"{var}_lag_max"] = df[lag_cols].max(axis=1, skipna=True)
-            df[f"{var}_valid_lags"] = df[lag_cols].notna().sum(axis=1).astype(float)
+    
 
     noisy_cols = [
         c for c in df.columns
         if ("_uncertainty" in c)
-        or (c.startswith(sat_prefixes) and "_lag" in c and not c.endswith(("_lag_mean", "_lag_max")))
+        or (c.startswith(sat_prefixes) and "_lag" in c)
     ]
     drop_cols = ["Date", "PN", "Year", "Day", "Season", "spatial_cluster"] + noisy_cols
     return df.drop(columns=[c for c in drop_cols if c in df.columns])
@@ -90,7 +82,7 @@ def main() -> None:
     X_all = engineer_features(df)
 
     PREPROCESSING_TAG = (
-        "Clean RF + lag summaries + drop raw lags/uncertainties + YDOY sin/cos + OOF prob multipliers"
+        " drop raw lags/uncertainties + OOF prob multipliers"
     )
 
     cv_years = df["Date"].dt.year.values

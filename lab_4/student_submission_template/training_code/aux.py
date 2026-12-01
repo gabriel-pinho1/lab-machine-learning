@@ -69,6 +69,28 @@ def SST_UI_SST_Square(df: pd.DataFrame) -> pd.DataFrame:
     df["SST_squared"] = df["SST"] ** 2
     return df
 
+def rolling_averages(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    sat_prefixes = (
+              "CHL", "DIATO", "DINO", "HAPTO", "GREEN",
+              "PROKAR", "PROCHLO", "MICRO", "NANO", "PICO",
+          )
+    for var in sat_prefixes:
+    # Recent window: lags 1 to 7
+        recent_cols = [f"{var}_lag{i}" for i in range(1, 8) if f"{var}_lag{i}" in df.columns]
+    if recent_cols:
+        df[f"{var}_roll7_mean"] = df[recent_cols].mean(axis=1, skipna=True)
+
+    # Longer window: lags 8 to 30
+        older_cols = [f"{var}_lag{i}" for i in range(8, 31) if f"{var}_lag{i}" in df.columns]
+    if older_cols:
+        df[f"{var}_roll30_mean"] = df[older_cols].mean(axis=1, skipna=True)
+    return df
+
+def missing_value_count(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df["missing_values"] = df.isna().sum(axis=1).astype(float)
+    return df
 
 
 def log_experiment(
