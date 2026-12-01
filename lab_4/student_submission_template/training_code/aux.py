@@ -55,7 +55,7 @@ def trimester_sine(df: pd.DataFrame):
 
 def flag_chl(df: pd.DataFrame) -> pd.DataFrame:
   df = df.copy()
-  df["CHL_flag"] = df["CHL"].notna().astype(float)
+  df["CHL_flag"] = df["CHL_lag0"].notna().astype(float)
   return df
 
 def log_chl(df: pd.DataFrame) -> pd.DataFrame:

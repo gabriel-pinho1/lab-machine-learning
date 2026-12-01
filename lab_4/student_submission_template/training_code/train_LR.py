@@ -8,8 +8,9 @@ from aux import log_experiment, month_sine, read_table, trimester_sine, annual_h
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import balanced_accuracy_score, average_precision_score, brier_score_loss
+from sklearn.metrics import balanced_accuracy_score, confusion_matrix
 from sklearn.preprocessing import StandardScaler
+
 
 
 
@@ -41,21 +42,27 @@ def tune_hyperparameters(folds: list, param_grid: list):
 
   for params in param_grid:
     fold_metrics = {}
+    all_y_true, all_y_pred = [], []
+
     for year, X_tr, Y_tr, X_va, Y_va in folds:
       model = LogisticRegression(**params, max_iter=5000, random_state=42)
       model.fit(X_tr, Y_tr)
-      
-      y_prob = model.predict(X_va)
-      
+
+      y_pred = model.predict(X_va)
+      all_y_true.append(Y_va)
+      all_y_pred.append(y_pred)
+
       fold_metrics[year] = {
-          "bacc": balanced_accuracy_score(Y_va, y_prob),
-          
+          "bacc": balanced_accuracy_score(Y_va, y_pred),
       }
 
-    mean_bacc = np.mean([m["bacc"] for m in fold_metrics.values()])
-    
-    if mean_bacc > best_bacc_score:
-      best_bacc_score, best_params, best_details = mean_bacc, params, fold_metrics
+    # Global Balanced Accuracy across all pooled validation years (all 4 classes present)
+    pooled_bacc = balanced_accuracy_score(
+        np.concatenate(all_y_true), np.concatenate(all_y_pred)
+    )
+
+    if pooled_bacc > best_bacc_score:
+      best_bacc_score, best_params, best_details = pooled_bacc, params, fold_metrics
 
   return best_params, best_bacc_score, best_details
 
@@ -84,7 +91,7 @@ def main():
     doy = df["Date"].dt.dayofyear
     df["YDOY_sin"] = np.sin(2 * np.pi * doy / 365.25)
     Y_all = df["PN"]
-    df_missing = [  c for c in df.columns if c.startswith((    "CHL", "DIATO", "DINO", "HAPTO", "GREEN",     "PROKAR", "PROCHLO", "MICRO", "NANO", "PICO" ))]
+    df_missing = [  c for c in df.columns if c.startswith(("CHL", "DIATO", "DINO", "HAPTO", "GREEN", "PROKAR", "PROCHLO", "MICRO", "NANO", "PICO" ))]
     cols_to_drop = ["Date", "PN", "Year", "Day", "Season", "spatial_cluster"] + df_missing
     X_all = df.drop(columns=[c for c in cols_to_drop if c in df.columns])
     
@@ -114,7 +121,7 @@ def main():
     ]
 
     # Inner loop tuning (cross validation)
-    val_years = [2016, 2018, 2019]
+    val_years = [2016,2017, 2018, 2019]
     inner_folds = [
         (
             yr,
@@ -144,6 +151,32 @@ def main():
         f"Validation average bacc:   {mean_bacc:.4f} (+/- {np.std([m['bacc'] for m in fold_metrics.values()]):.4f})\n"
        
     )
+
+    all_y_true, all_y_pred = [], []
+    for yr, X_tr, Y_tr, X_va, Y_va in inner_folds:
+        oof_model = LogisticRegression(**best_params, max_iter=5000, random_state=42)
+        oof_model.fit(X_tr, Y_tr)
+        all_y_true.append(Y_va)
+        all_y_pred.append(oof_model.predict(X_va))
+
+    y_true_oof = np.concatenate(all_y_true)
+    y_pred_oof = np.concatenate(all_y_pred)
+    labels = [0, 1, 2, 3]
+
+    print("--- Validation OOF Confusion Matrix (Counts) ---")
+    print(pd.DataFrame(
+        confusion_matrix(y_true_oof, y_pred_oof, labels=labels),
+        index=[f"True_{i}" for i in labels],
+        columns=[f"Pred_{i}" for i in labels],
+    ))
+
+    print("\n--- Validation OOF Confusion Matrix (Recall / Row-Normalized) ---")
+    print(pd.DataFrame(
+        confusion_matrix(y_true_oof, y_pred_oof, labels=labels, normalize="true"),
+        index=[f"True_{i}" for i in labels],
+        columns=[f"Pred_{i}" for i in labels],
+    ).round(3), "\n")
+    # -----------------------------------------------
 
 
     test_year = 2020

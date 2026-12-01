@@ -1,33 +1,21 @@
 from __future__ import annotations
-import pickle
-import numpy as np
-import matplotlib
-import matplotlib.pyplot as plt
+
 import argparse
 from pathlib import Path
-import gc
+import pickle
+
+from aux import log_experiment, month_sine, read_table, trimester_sine
+import numpy as np
 import pandas as pd
-from scipy.stats import zscore
-
-from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.model_selection import TimeSeriesSplit
-from sklearn.metrics import balanced_accuracy_score
-from aux import read_table, log_experiment, month_sine, trimester_sine
+from sklearn.metrics import balanced_accuracy_score, confusion_matrix
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data", required=True, type=Path)
-    parser.add_argument("--output", required=True, type=Path)
-    
-    args = parser.parse_args()
+def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df = month_sine(df)
+    df = trimester_sine(df)
 
-    df = read_table(args.data)
-  
-
-   
-    
     for c in range(6):
         df[f"cluster_{c}"] = (df["spatial_cluster"] == c).astype(float)
 
@@ -36,197 +24,262 @@ def main() -> None:
 
     doy = df["Date"].dt.dayofyear
     df["YDOY_sin"] = np.sin(2 * np.pi * doy / 365.25)
-    
-    Y_cv = df["PN"]
-    X_cv = df.drop(columns = ["Date", "PN","Year","Day", "Season"])
+    df["YDOY_cos"] = np.cos(2 * np.pi * doy / 365.25)
 
-    PREPROCESSING_TAG = "drop CHL + drop CHL_uncertainty + drop Year + drop Day + Replace Cluster + Replace Season"
-    # TAG structure e.g. "drop Variable + Add Variable + what was done to andle missing data etc"
+    sat_prefixes = (
+        "CHL", "DIATO", "DINO", "HAPTO", "GREEN",
+        "PROKAR", "PROCHLO", "MICRO", "NANO", "PICO"
+    )
+    for var in ["CHL", "DIATO", "DINO", "MICRO", "NANO", "PICO"]:
+        lag_cols = [
+            c for c in df.columns
+            if c.startswith(f"{var}_lag") and "uncertainty" not in c
+        ]
+        if lag_cols:
+            df[f"{var}_lag_mean"] = df[lag_cols].mean(axis=1, skipna=True)
+            df[f"{var}_lag_max"] = df[lag_cols].max(axis=1, skipna=True)
+            df[f"{var}_valid_lags"] = df[lag_cols].notna().sum(axis=1).astype(float)
 
-    # 2. Build CV splits dynamically using dates in X_cv
-    cv_dates = df["Date"]
-    cv_years = cv_dates.dt.year.values
+    noisy_cols = [
+        c for c in df.columns
+        if ("_uncertainty" in c)
+        or (c.startswith(sat_prefixes) and "_lag" in c and not c.endswith(("_lag_mean", "_lag_max")))
+    ]
+    drop_cols = ["Date", "PN", "Year", "Day", "Season", "spatial_cluster"] + noisy_cols
+    return df.drop(columns=[c for c in drop_cols if c in df.columns])
 
-    validation_years = [2016,2018,2019] # 2017 has no true positives therefore AUC is not defined
-    test_years = [2017,2019,2020]
-    custom_cv_splits = []
-    for val_year, test_year in zip(validation_years, test_years):
-        train_idx = np.where(cv_years < val_year)[0]
 
-        val_idx = np.where(cv_years == val_year)[0]
-        test_idx = np.where(cv_years == test_year)[0]
-        custom_cv_splits.append((train_idx, val_idx, test_idx))
+def tune_class_multipliers_grid(y_true: np.ndarray, y_probs: np.ndarray) -> np.ndarray:
     
-    
-    class_weight_vec = ["balanced"]
-    tree_depth_vec = [3,5,10,None]
-    min_sample_split_vec = [2, 5]
-    min_samples_leaf_vec =  [1, 3]
-    
+    best_w = np.array([1.0, 1.0, 1.0, 1.0])
+    best_score = balanced_accuracy_score(y_true, np.argmax(y_probs, axis=1))
+
+    # Stage 1: Coarse search across wide multiplicative ranges
+    grid_1 = np.geomspace(0.5, 8.0, 15)  # 15 log-spaced steps from 0.5x to 8.0x
+    for w1 in grid_1:
+        for w2 in grid_1:
+            for w3 in grid_1:
+                w = np.array([1.0, w1, w2, w3])
+                preds = np.argmax(y_probs * w, axis=1)
+                score = balanced_accuracy_score(y_true, preds)
+                if score > best_score:
+                    best_score = score
+                    best_w = w
+
+    # Stage 2: Fine search (+/- 35% around the best coarse multipliers)
+    for w1 in np.linspace(best_w[1] * 0.65, best_w[1] * 1.35, 11):
+        for w2 in np.linspace(best_w[2] * 0.65, best_w[2] * 1.35, 11):
+            for w3 in np.linspace(best_w[3] * 0.65, best_w[3] * 1.35, 11):
+                w = np.array([1.0, w1, w2, w3])
+                preds = np.argmax(y_probs * w, axis=1)
+                score = balanced_accuracy_score(y_true, preds)
+                if score > best_score:
+                    best_score = score
+                    best_w = w
+
+    return best_w
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+
+    df = read_table(args.data)
+    Y_all = df["PN"]
+    X_all = engineer_features(df)
+
+    PREPROCESSING_TAG = (
+        "Clean RF + lag summaries + drop raw lags/uncertainties + YDOY sin/cos + OOF prob multipliers"
+    )
+
+    cv_years = df["Date"].dt.year.values
+    validation_years = [2016, 2017, 2018, 2019]
+    custom_cv_splits = [
+        (np.where(cv_years < yr)[0], np.where(cv_years == yr)[0])
+        for yr in validation_years
+    ]
+
+    class_weight_vec = ["balanced", "balanced_subsample"]
+    tree_depth_vec = [6, 10, 15, None]
+    min_sample_split_vec = [2, 5, 10]
+    min_samples_leaf_vec = [1, 3, 5]
+    max_features_vec = ["sqrt", 0.5]
     random_state = 42
 
     mean_best = -1.0
-    criterion_best = None
-    leaf_best = None
-    split_best = None
-    depth_best = None
-    weight_best = None
+    best_cfg = {}
 
-    #forest hyperparameter cv
     for weight in class_weight_vec:
+        for max_feat in max_features_vec:
+            for sample_leaf in min_samples_leaf_vec:
+                for sample_split in min_sample_split_vec:
+                    for depth in tree_depth_vec:
+                        oof_true, oof_pred = [], []
+                        for train_index, val_index in custom_cv_splits:
+                            clf = RandomForestClassifier(
+                                n_estimators=150,
+                                class_weight=weight,
+                                criterion="gini",
+                                max_depth=depth,
+                                min_samples_split=sample_split,
+                                min_samples_leaf=sample_leaf,
+                                max_features=max_feat,
+                                n_jobs=-1,
+                                random_state=random_state,
+                            )
+                            clf.fit(X_all.iloc[train_index], Y_all.iloc[train_index])
+                            oof_true.append(Y_all.iloc[val_index].values)
+                            oof_pred.append(clf.predict(X_all.iloc[val_index]))
 
-        for sample_leaf in min_samples_leaf_vec:
-            for sample_split in min_sample_split_vec:
-                for depth in tree_depth_vec:
-                    fold_balanced_accuracy = []
-                    for train_index, val_index, test_idx in custom_cv_splits:
-                        X_train_fold, X_val_fold = X_cv.iloc[train_index].copy(), X_cv.iloc[val_index].copy()
-                        
-                        Y_train_fold, Y_val_fold = Y_cv.iloc[train_index].copy(), Y_cv.iloc[val_index].copy()
-                        
+                        pooled_score = balanced_accuracy_score(
+                            np.concatenate(oof_true), np.concatenate(oof_pred)
+                        )
+                        if pooled_score > mean_best:
+                            mean_best = pooled_score
+                            best_cfg = {
+                                "class_weight": weight,
+                                "criterion": "gini",
+                                "max_depth": depth,
+                                "min_samples_split": sample_split,
+                                "min_samples_leaf": sample_leaf,
+                                "max_features": max_feat,
+                            }
 
-                        forest_model = clf = RandomForestClassifier(
-                                            n_estimators= 100,
-                                            class_weight= weight,
-                                            criterion= "gini",         # 'gini' ou 'entropy'
-                                            max_depth=depth,              # Limita a profundidade máxima a 5 níveis
-                                            min_samples_split=sample_split,     # Um nó precisa de ter pelo menos 10 amostras para ser dividido
-                                            min_samples_leaf=sample_leaf,       # Cada folha deve ter pelo menos 4 amostras
-                                            max_features='sqrt',      # Utiliza sqrt(n_features) em cada divisão
-                                            n_jobs=-1,                # Usa mais cores do CPU
-                                            random_state=random_state           # Garante a reprodução dos mesmos resultados
-                                        )
-                        forest_model.fit(X_train_fold, Y_train_fold)
-                        y_pred = forest_model.predict(X_val_fold)
-                        bacc = balanced_accuracy_score(Y_val_fold, y_pred)
-                        if not np.isnan(bacc):
-                            fold_balanced_accuracy.append(bacc)
-                
-                    mean_score = np.mean(fold_balanced_accuracy)
-
-                    if mean_score > mean_best:
-                        mean_best = mean_score
-                        depth_best = depth
-                        criterion_best = "gini"
-                        leaf_best = sample_leaf
-                        split_best = sample_split
-                        weight_best = weight
-
-    #posterior forest size iteration
-
-
-
-
-    print("=" * 40)
+    print("=" * 45)
     print("     BEST HYPERPARAMETER SEARCH RESULTS     ")
-    print("=" * 40)
-    print(f"Best Validation mean bacc Score: {mean_best:.4f}\n")
-    print("Optimal Hyperparameters:")
-    print(f"   criterion:         '{criterion_best}'")
-    print(f"   class_weight:      {weight_best}")
-    print(f"   max_depth:         {depth_best}")
-    print(f"   min_samples_leaf:  {leaf_best}")
-    print(f"   min_samples_split: {split_best}")
-    print("=" * 40)
+    print("=" * 45)
+    print(f"Best Raw Pooled Validation bacc: {mean_best:.4f}")
+    for k, v in best_cfg.items():
+        print(f"   {k:<20}: {v}")
+    print("=" * 45)
 
- 
-
-
-
-    # Posterior forest size iteration across ALL validation years
-    tree_steps = range(10, 701, 10)
+    # Collect OOF probabilities with 700 trees
+    tree_steps = range(50, 701, 25)
     fold_curves = []
+    all_y_true, all_y_probs = [], []
 
-    for train_index, val_index, _ in custom_cv_splits:
-        X_tr, X_va = X_cv.iloc[train_index], X_cv.iloc[val_index]
-        Y_tr, Y_va = Y_cv.iloc[train_index], Y_cv.iloc[val_index]
+    for train_index, val_index in custom_cv_splits:
+        X_tr, X_va = X_all.iloc[train_index], X_all.iloc[val_index]
+        Y_tr, Y_va = Y_all.iloc[train_index], Y_all.iloc[val_index]
 
         big_model = RandomForestClassifier(
             n_estimators=700,
             n_jobs=-1,
-            class_weight=weight_best,
-            criterion=criterion_best,
-            max_depth=depth_best,
-            min_samples_split=split_best,
-            min_samples_leaf=leaf_best,
-            max_features="sqrt",
             random_state=random_state,
+            **best_cfg,
         )
         big_model.fit(X_tr, Y_tr)
 
-        all_tree_probs = np.array(
-            [tree.predict_proba(X_va.values) for tree in big_model.estimators_]
-        )
+        va_probs = big_model.predict_proba(X_va)
+        all_y_true.append(Y_va.values)
+        all_y_probs.append(va_probs)
 
+        all_tree_probs = np.array(
+            [tree.predict_proba(X_va.to_numpy()) for tree in big_model.estimators_]
+        )
         fold_scores = [
-            balanced_accuracy_score(Y_va, np.argmax(np.mean(all_tree_probs[:k], axis=0), axis=1))
+            balanced_accuracy_score(
+                Y_va, np.argmax(np.mean(all_tree_probs[:k], axis=0), axis=1)
+            )
             for k in tree_steps
         ]
         fold_curves.append(fold_scores)
 
-    # Mean bacc curve across 2016, 2018, and 2019
     mean_balanced_accuracy_curve = np.mean(fold_curves, axis=0)
     balanced_accuracy_700 = mean_balanced_accuracy_curve[-1]
-    window = 6  # Current step k + the next 5 tested steps
+    window = 4
     threshold = 0.998 * balanced_accuracy_700
-    diminished_returns = tree_steps[-1]  # Fallback to 700 if plateau isn't sustained
+    diminished_returns = tree_steps[-1]
 
     for i in range(len(tree_steps) - window + 1):
         if all(score >= threshold for score in mean_balanced_accuracy_curve[i : i + window]):
             diminished_returns = tree_steps[i]
             break
 
-    print("=" * 40)
-    print(f" Full 700-Tree Mean bacc:       {balanced_accuracy_700:.4f}")
+    y_true_oof = np.concatenate(all_y_true)
+    y_probs_oof = np.concatenate(all_y_probs, axis=0)
+    labels = [0, 1, 2, 3]
+
+    # Tune class probability multipliers on pooled OOF probabilities
+    best_multipliers = tune_class_multipliers_grid(y_true_oof, y_probs_oof)
+    y_pred_oof_raw = np.argmax(y_probs_oof, axis=1)
+    y_pred_oof_tuned = np.argmax(y_probs_oof * best_multipliers, axis=1)
+
+    raw_oof_bacc = balanced_accuracy_score(y_true_oof, y_pred_oof_raw)
+    tuned_oof_bacc = balanced_accuracy_score(y_true_oof, y_pred_oof_tuned)
+
+    print("\n" + "=" * 45)
     print(f" Diminishing Returns Tree Cutoff:  {diminished_returns}")
-    print("=" * 40)
-        
+    print(f" Raw Pooled OOF bacc:              {raw_oof_bacc:.4f}")
+    print(f" Tuned Pooled OOF bacc:            {tuned_oof_bacc:.4f}")
+    print(f" Learned Class Multipliers:        {np.round(best_multipliers, 3)}")
+    print("=" * 45)
 
+    print("\n--- Validation OOF Confusion Matrix (Tuned Recall / Row-Normalized) ---")
+    print(pd.DataFrame(
+        confusion_matrix(y_true_oof, y_pred_oof_tuned, labels=labels, normalize="true"),
+        index=[f"True_{i}" for i in labels],
+        columns=[f"Pred_{i}" for i in labels],
+    ).round(3), "\n")
 
+    # Holdout 2020 check: compare raw argmax vs OOF-tuned multipliers
+    tr_2020 = np.where(cv_years < 2020)[0]
+    te_2020 = np.where(cv_years == 2020)[0]
+    test_2020_model = RandomForestClassifier(
+        n_estimators=diminished_returns,
+        n_jobs=-1,
+        random_state=random_state,
+        **best_cfg,
+    )
+    test_2020_model.fit(X_all.iloc[tr_2020], Y_all.iloc[tr_2020])
+    probs_2020 = test_2020_model.predict_proba(X_all.iloc[te_2020])
 
-    final_model = RandomForestClassifier(   # model with a lot of trees to determine diminishing returns
-    n_estimators= diminished_returns,
-    n_jobs = -1,
-    class_weight = weight_best,
-    criterion=criterion_best,
-    max_depth=depth_best,
-    min_samples_split=split_best,
-    min_samples_leaf=leaf_best,
-    max_features="sqrt",
-    random_state=random_state,
-        )
-    final_model.fit(X_cv, Y_cv)
+    y_2020_raw = np.argmax(probs_2020, axis=1)
+    y_2020_tuned = np.argmax(probs_2020 * best_multipliers, axis=1)
 
+    print(f"Test 2020 bacc (Raw argmax):       {balanced_accuracy_score(Y_all.iloc[te_2020], y_2020_raw):.4f}")
+    print(f"Test 2020 bacc (Tuned multipliers):{balanced_accuracy_score(Y_all.iloc[te_2020], y_2020_tuned):.4f}")
+    print("--- Test 2020 Confusion Matrix (Tuned Recall / Row-Normalized) ---")
+    print(pd.DataFrame(
+        confusion_matrix(Y_all.iloc[te_2020], y_2020_tuned, labels=labels, normalize="true"),
+        index=[f"True_{i}" for i in labels],
+        columns=[f"Pred_{i}" for i in labels],
+    ).round(3), "\n")
+
+    # Fit final model on all training data and save multipliers + column order
+    final_model = RandomForestClassifier(
+        n_estimators=diminished_returns,
+        n_jobs=-1,
+        random_state=random_state,
+        **best_cfg,
+    )
+    final_model.fit(X_all, Y_all)
 
     model_artifact = {
-    "model": final_model
-    } 
+        "model": final_model,
+        "cols": list(X_all.columns),
+        "class_multipliers": best_multipliers,
+    }
 
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     with open(args.output, "wb") as f:
         pickle.dump(model_artifact, f)
 
-        best_hyperparams = {
-        "n_estimators" : diminished_returns,
-        "class_weight" : weight_best,
-        "criterion":criterion_best,
-        "max_depth":depth_best,
-        "min_samples_split":split_best,
-        "min_samples_leaf": leaf_best,
-        "max_features":"sqrt",
-        "random_state" :random_state,
-        }
-
-
-
+    best_hyperparams = {
+        "n_estimators": diminished_returns,
+        "random_state": random_state,
+        "class_multipliers": [round(float(x), 4) for x in best_multipliers],
+        **best_cfg,
+    }
     log_experiment(
         model_type="RandomForestClassifier",
         preprocessing_tag=PREPROCESSING_TAG,
-        val_bacc=mean_best,
+        val_bacc=tuned_oof_bacc,
         best_params=best_hyperparams,
     )
 
+
 if __name__ == "__main__":
     main()
-
-
 #python train_forest.py --data ../../data/classification_task2_train.csv --output ../best_model/model_forest.pkl
