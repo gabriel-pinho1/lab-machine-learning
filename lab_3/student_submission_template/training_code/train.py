@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+
 import argparse
 from pathlib import Path
 import pickle
 
 from aux import log_experiment, month_sine, read_table, trimester_sine
+from joblib import Parallel, delayed
 import numpy as np
 import pandas as pd
-from scipy.stats import rankdata
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score, average_precision_score, brier_score_loss
+from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+from sklearn.model_selection import ParameterGrid
 from sklearn.preprocessing import StandardScaler
 
 BEST_LR_PARAMS = {
@@ -20,34 +22,66 @@ BEST_LR_PARAMS = {
     "class_weight": "balanced",
 }
 
-BEST_HGB_PARAMS = {
-    "l2_regularization": 100.0,
-    "learning_rate": 0.01,
-    "max_bins": 32,
-    "max_depth": 2,
-    "max_features": 0.7,
-    "max_iter": 200,
-    "max_leaf_nodes": 4,
-    "min_samples_leaf": 100
-}
+
+def compute_target_maps(X_tr: pd.DataFrame, Y_tr: np.ndarray, smoothing: float = 10.0):
+  prior = float(np.mean(Y_tr))
+  inter_tr = X_tr["Season"].astype(str) + "_" + X_tr["spatial_cluster"].astype(str)
+
+  df_tmp = pd.DataFrame({
+      "Season": X_tr["Season"].values,
+      "spatial_cluster": X_tr["spatial_cluster"].values,
+      "inter": inter_tr.values,
+      "HAB": Y_tr,
+  })
+
+  season_map = {
+      s: float((grp["HAB"].sum() + smoothing * prior) / (len(grp) + smoothing))
+      for s, grp in df_tmp.groupby("Season")
+  }
+  cluster_map = {
+      c: float((grp["HAB"].sum() + smoothing * prior) / (len(grp) + smoothing))
+      for c, grp in df_tmp.groupby("spatial_cluster")
+  }
+  inter_map = {
+      ic: float((grp["HAB"].sum() + smoothing * prior) / (len(grp) + smoothing))
+      for ic, grp in df_tmp.groupby("inter")
+  }
+
+  return season_map, cluster_map, inter_map, prior
 
 
-HGB_CAT_COLS = ["Season", "spatial_cluster"]
+def apply_target_maps(
+    X: pd.DataFrame,
+    season_map: dict,
+    cluster_map: dict,
+    inter_map: dict,
+    prior: float,
+) -> pd.DataFrame:
+  X_out = X.copy()
+  inter_col = X_out["Season"].astype(str) + "_" + X_out["spatial_cluster"].astype(str)
+
+  X_out["Season"] = X_out["Season"].map(season_map).fillna(prior).astype(float)
+  X_out["spatial_cluster"] = X_out["spatial_cluster"].map(cluster_map).fillna(prior).astype(float)
+  X_out["season_cluster_risk"] = inter_col.map(inter_map).fillna(prior).astype(float)
+  return X_out
 
 
-def build_feature_sets(df: pd.DataFrame):
-
-  # 1. HGB features
+def build_feature_sets(
+    df: pd.DataFrame,
+    season_map: dict,
+    cluster_map: dict,
+    inter_map: dict,
+    prior: float,
+):
   hgb_drop = ["Date", "HAB", "Year", "Month", "Day", "YDOY"]
   df_hgb = df.copy()
   df_hgb["abs_UI"] = np.abs(df_hgb["UI"])
   df_hgb["chl_snr"] = df_hgb["CHL"] / (df_hgb["CHL_uncertainty"] + 1e-6)
-  doy = df_hgb["Date"].dt.dayofyear
-  df_hgb["Doy"] =  doy 
+  df_hgb["Doy"] = df_hgb["Date"].dt.dayofyear
+  df_hgb = apply_target_maps(df_hgb, season_map, cluster_map, inter_map, prior)
   X_hgb = df_hgb.drop(columns=hgb_drop, errors="ignore").copy()
   hgb_cols = list(X_hgb.columns)
 
-  # 2. LR features
   df_lr = month_sine(df.copy())
   df_lr = trimester_sine(df_lr)
 
@@ -69,7 +103,6 @@ def build_feature_sets(df: pd.DataFrame):
       "Day",
       "Season",
       "spatial_cluster",
-      
   ]
   X_lr = df_lr.drop(columns=lr_drop, errors="ignore").copy()
 
@@ -86,36 +119,68 @@ def transform_lr_split(
     binary_cols: list[str],
 ):
   scaler = StandardScaler()
-  X_tr_mat = np.hstack(
-      [scaler.fit_transform(X_tr[num_cols]), X_tr[binary_cols].values]
-  )
-  X_va_mat = np.hstack(
-      [scaler.transform(X_va[num_cols]), X_va[binary_cols].values]
-  )
+  X_tr_mat = np.hstack([scaler.fit_transform(X_tr[num_cols]), X_tr[binary_cols].values])
+  X_va_mat = np.hstack([scaler.transform(X_va[num_cols]), X_va[binary_cols].values])
   return X_tr_mat, X_va_mat, scaler
 
 
-def apply_blend(p_lr: np.ndarray, p_hgb: np.ndarray, w_lr: float, mode: str):
-  if mode == "rank" and len(p_lr) > 1:
-    p_lr = rankdata(p_lr) / len(p_lr)
-    p_hgb = rankdata(p_hgb) / len(p_hgb)
-  #return w_lr * p_lr + (1.0 - w_lr) * p_hgb
-  return w_lr * (p_lr ** 2) + (1 - w_lr) * (p_hgb ** 2)
+def apply_blend(p_lr: np.ndarray, p_hgb: np.ndarray, w_lr: float, mode: str) -> np.ndarray:
+  eps = 1e-6
+  p_lr_c = np.clip(p_lr, eps, 1.0 - eps)
+  p_hgb_c = np.clip(p_hgb, eps, 1.0 - eps)
+
+  if mode == "logit":
+    logit_lr = np.log(p_lr_c / (1.0 - p_lr_c))
+    logit_hgb = np.log(p_hgb_c / (1.0 - p_hgb_c))
+    blended_logit = w_lr * logit_lr + (1.0 - w_lr) * logit_hgb
+    return 1.0 / (1.0 + np.exp(-blended_logit))
+  if mode == "geom":
+    return (p_lr_c ** w_lr) * (p_hgb_c ** (1.0 - w_lr))
+  return w_lr * p_lr + (1.0 - w_lr) * p_hgb
 
 
-def predict_blend(artifact: dict, df_test: pd.DataFrame) -> np.ndarray:
-  """Generates blended probabilities on unseen data using the saved artifact."""
-  X_lr, _, _, X_hgb, _ = build_feature_sets(df_test)
+def _evaluate_hgb_in_blend(
+    hgb_params: dict,
+    prepared_folds: list,
+    lr_oof: dict,
+    y_va_dict: dict,
+):
+  val_years = list(lr_oof.keys())
+  hgb_oof = {}
+  hgb_scores = {}
 
-  X_lr_mat = np.hstack([
-      artifact["lr_scaler"].transform(X_lr[artifact["lr_num_cols"]]),
-      X_lr[artifact["lr_binary_cols"]].values,
-  ])
-  X_hgb_df = X_hgb[artifact["hgb_cols"]]
+  for yr, X_tr_hgb, Y_tr, X_va_hgb in prepared_folds:
+    model = HistGradientBoostingClassifier(**hgb_params, random_state=42)
+    model.fit(X_tr_hgb, Y_tr)
+    hgb_oof[yr] = model.predict_proba(X_va_hgb)[:, 1]
+    hgb_scores[yr] = roc_auc_score(y_va_dict[yr], hgb_oof[yr])
 
-  p_lr = artifact["lr_model"].predict_proba(X_lr_mat)[:, 1]
-  p_hgb = artifact["hgb_model"].predict_proba(X_hgb_df)[:, 1]
-  return apply_blend(p_lr, p_hgb, artifact["w_lr"], artifact["blend_mode"])
+  best_local = None
+  for w_lr in np.round(np.linspace(0.0, 1.0, 21), 2):
+    for mode in ["logit", "geom", "raw"]:
+      metrics_va = []
+      for yr in val_years:
+        p_blend = apply_blend(lr_oof[yr], hgb_oof[yr], float(w_lr), mode)
+        metrics_va.append({
+            "auc": roc_auc_score(y_va_dict[yr], p_blend),
+            "ap": average_precision_score(y_va_dict[yr], p_blend),
+            "brier": brier_score_loss(y_va_dict[yr], p_blend),
+        })
+
+      mean_auc = float(np.mean([m["auc"] for m in metrics_va]))
+      if best_local is None or mean_auc > best_local["mean_auc"]:
+        best_local = {
+            "hgb_params": hgb_params,
+            "mode": mode,
+            "w_lr": float(w_lr),
+            "mean_auc": mean_auc,
+            "mean_ap": float(np.mean([m["ap"] for m in metrics_va])),
+            "mean_brier": float(np.mean([m["brier"] for m in metrics_va])),
+            "metrics_va": metrics_va,
+            "hgb_scores": hgb_scores,
+        }
+
+  return best_local
 
 
 def main():
@@ -128,94 +193,102 @@ def main():
   Y_all = df["HAB"].values
   years = df["Date"].dt.year.values
 
-  X_lr_all, num_cols, binary_cols, X_hgb_all, hgb_cols = build_feature_sets(df)
-
-  # 1. Generate leak-free out-of-fold validation predictions on [2016, 2018, 2019]
   val_years = [2016, 2018, 2019]
-  lr_oof, hgb_oof, y_va_dict = {}, {}, {}
-  lr_scores, hgb_scores = {}, {}
+  lr_oof, y_va_dict, lr_scores = {}, {}, {}
+  prepared_hgb_folds = []
 
   for yr in val_years:
     tr_idx = np.where(years < yr)[0]
     va_idx = np.where(years == yr)[0]
     y_va_dict[yr] = Y_all[va_idx]
 
-    X_tr_lr, X_va_lr, _ = transform_lr_split(
-        X_lr_all.iloc[tr_idx], X_lr_all.iloc[va_idx], num_cols, binary_cols
+    s_map, c_map, i_map, prior = compute_target_maps(df.iloc[tr_idx], Y_all[tr_idx])
+    X_lr_fold, num_cols, binary_cols, X_hgb_fold, _ = build_feature_sets(
+        df, s_map, c_map, i_map, prior
     )
-    lr_model = LogisticRegression(
-        **BEST_LR_PARAMS, max_iter=2000, random_state=42
-    ).fit(X_tr_lr, Y_all[tr_idx])
 
-    hgb_model = HistGradientBoostingClassifier(
-        **BEST_HGB_PARAMS, categorical_features=HGB_CAT_COLS, random_state=42
-    ).fit(X_hgb_all.iloc[tr_idx], Y_all[tr_idx])
-
+    X_tr_lr, X_va_lr, _ = transform_lr_split(
+        X_lr_fold.iloc[tr_idx], X_lr_fold.iloc[va_idx], num_cols, binary_cols
+    )
+    lr_model = LogisticRegression(**BEST_LR_PARAMS, max_iter=2000, random_state=42).fit(
+        X_tr_lr, Y_all[tr_idx]
+    )
     lr_oof[yr] = lr_model.predict_proba(X_va_lr)[:, 1]
-    hgb_oof[yr] = hgb_model.predict_proba(X_hgb_all.iloc[va_idx])[:, 1]
-
     lr_scores[yr] = roc_auc_score(y_va_dict[yr], lr_oof[yr])
-    hgb_scores[yr] = roc_auc_score(y_va_dict[yr], hgb_oof[yr])
+
+    prepared_hgb_folds.append(
+        (yr, X_hgb_fold.iloc[tr_idx].copy(), Y_all[tr_idx], X_hgb_fold.iloc[va_idx].copy())
+    )
 
   print(
-      f"LR  CV AUC: {np.mean(list(lr_scores.values())):.4f} | "
+      f"Fixed LR CV AUC: {np.mean(list(lr_scores.values())):.4f} | "
       + ", ".join(f"{yr}: {auc:.4f}" for yr, auc in lr_scores.items())
   )
-  print(
-      f"HGB CV AUC: {np.mean(list(hgb_scores.values())):.4f} | "
-      + ", ".join(f"{yr}: {auc:.4f}" for yr, auc in hgb_scores.items())
-      + "\n"
+
+  hgb_grid = list(
+      ParameterGrid({
+          "max_iter": [100, 200, 300],
+          "learning_rate": [0.01, 0.03, 0.05, 0.1],
+          "max_leaf_nodes": [4, 6, 8],
+          "max_depth": [2, 3],
+          "min_samples_leaf": [40, 60, 80, 100],
+          "l2_regularization": [50, 100],
+          "max_features": [0.6, 0.8, 1.0],
+          "max_bins": [32, 64],
+          "class_weight": [None, "balanced"],
+      })
   )
 
-  blend_candidates = []
-  for w_lr in np.round(np.linspace(0.0, 1.0, 11), 2):
-    for mode in ["raw", "rank"]:
-      metrics_va = []
-      for yr in val_years:
-        p_blend = apply_blend(lr_oof[yr], hgb_oof[yr], float(w_lr), mode)
-        metrics_va.append({
-            "auc": roc_auc_score(y_va_dict[yr], p_blend),
-            "ap": average_precision_score(y_va_dict[yr], p_blend),
-            "brier": brier_score_loss(y_va_dict[yr], p_blend)
-        })
-      
-      mean_auc = np.mean([m["auc"] for m in metrics_va])
-      mean_ap = np.mean([m["ap"] for m in metrics_va])
-      mean_brier = np.mean([m["brier"] for m in metrics_va])
-      
-      blend_candidates.append((mode, float(w_lr), float(mean_auc), float(mean_ap), float(mean_brier), metrics_va))
-
-  best_mode, best_w_lr, best_blend_auc, best_blend_ap, best_blend_brier, best_blend_folds = max(
-      blend_candidates, key=lambda r: r[2]
+  results = Parallel(n_jobs=-1)(
+      delayed(_evaluate_hgb_in_blend)(params, prepared_hgb_folds, lr_oof, y_va_dict)
+      for params in hgb_grid
   )
-  w_hgb = round(1.0 - best_w_lr, 1)
+
+  winner = max(results, key=lambda r: r["mean_auc"])
+  best_hgb_params = winner["hgb_params"]
+  best_mode = winner["mode"]
+  best_w_lr = winner["w_lr"]
+  w_hgb = round(1.0 - best_w_lr, 2)
 
   print(
-      f"\nWinning Blend -> mode={best_mode}, w_lr={best_w_lr:.1f}, w_hgb={w_hgb:.1f}\n"
-      f"  CV AUC:   {best_blend_auc:.4f} (+/- {np.std([m['auc'] for m in best_blend_folds]):.4f})\n"
-      f"  CV AP:    {best_blend_ap:.4f} (+/- {np.std([m['ap'] for m in best_blend_folds]):.4f})\n"
-      f"  CV Brier: {best_blend_brier:.4f} (+/- {np.std([m['brier'] for m in best_blend_folds]):.4f})"
+      f"\nWinning HGB inside Blend -> CV AUC: {np.mean(list(winner['hgb_scores'].values())):.4f} | "
+      + ", ".join(f"{yr}: {auc:.4f}" for yr, auc in winner["hgb_scores"].items())
   )
-  
+  print(f"Best HGB Params: {best_hgb_params}")
+  print(
+      f"\nWinning Blend -> mode={best_mode}, w_lr={best_w_lr:.2f}, w_hgb={w_hgb:.2f}\n"
+      f"  CV AUC:   {winner['mean_auc']:.4f} (+/- {np.std([m['auc'] for m in winner['metrics_va']]):.4f})\n"
+      f"  CV AP:    {winner['mean_ap']:.4f} (+/- {np.std([m['ap'] for m in winner['metrics_va']]):.4f})\n"
+      f"  CV Brier: {winner['mean_brier']:.4f} (+/- {np.std([m['brier'] for m in winner['metrics_va']]):.4f})"
+  )
+
+  for yr, m in zip(val_years, winner["metrics_va"]):
+    print(f"  Year {yr} Blend | AUC: {m['auc']:.4f} | AP: {m['ap']:.4f} | Brier: {m['brier']:.4f}")
+
+  # --- EXTERNAL HOLDOUT (TEST 2020) ---
   test_year = 2020
   tr_idx = np.where(years < test_year)[0]
   te_idx = np.where(years == test_year)[0]
 
-  X_tr_lr, X_te_lr, _ = transform_lr_split(
-      X_lr_all.iloc[tr_idx], X_lr_all.iloc[te_idx], num_cols, binary_cols
+  s_map_te, c_map_te, i_map_te, prior_te = compute_target_maps(df.iloc[tr_idx], Y_all[tr_idx])
+  X_lr_te_all, num_cols, binary_cols, X_hgb_te_all, _ = build_feature_sets(
+      df, s_map_te, c_map_te, i_map_te, prior_te
   )
-  lr_test_model = LogisticRegression(
-      **BEST_LR_PARAMS, max_iter=2000, random_state=42
-  ).fit(X_tr_lr, Y_all[tr_idx])
 
-  hgb_test_model = HistGradientBoostingClassifier(
-      **BEST_HGB_PARAMS, categorical_features=HGB_CAT_COLS, random_state=42
-  ).fit(X_hgb_all.iloc[tr_idx], Y_all[tr_idx])
+  X_tr_lr, X_te_lr, _ = transform_lr_split(
+      X_lr_te_all.iloc[tr_idx], X_lr_te_all.iloc[te_idx], num_cols, binary_cols
+  )
+  lr_test_model = LogisticRegression(**BEST_LR_PARAMS, max_iter=2000, random_state=42).fit(
+      X_tr_lr, Y_all[tr_idx]
+  )
+  hgb_test_model = HistGradientBoostingClassifier(**best_hgb_params, random_state=42).fit(
+      X_hgb_te_all.iloc[tr_idx], Y_all[tr_idx]
+  )
 
   p_te_lr = lr_test_model.predict_proba(X_te_lr)[:, 1]
-  p_te_hgb = hgb_test_model.predict_proba(X_hgb_all.iloc[te_idx])[:, 1]
+  p_te_hgb = hgb_test_model.predict_proba(X_hgb_te_all.iloc[te_idx])[:, 1]
   p_te_blend = apply_blend(p_te_lr, p_te_hgb, best_w_lr, best_mode)
-  
+
   test_auc = roc_auc_score(Y_all[te_idx], p_te_blend)
   test_ap = average_precision_score(Y_all[te_idx], p_te_blend)
   test_brier = brier_score_loss(Y_all[te_idx], p_te_blend)
@@ -226,35 +299,39 @@ def main():
   print(f"Brier Test {test_year}: {test_brier:.4f}")
 
   PREPROCESSING_TAG = (
-      "LR(drop CHL, cyclical+onehot + only trimester functions) + HGB(native CHL NaNs, native Season &"
-      " cluster, drop YDOY)"
+      "Joint Blend Tuning: LR(fixed) + HGB(smoothed target enc Season/cluster/inter, no ColumnTransformer)"
   )
   log_experiment(
-      model_type=f"Blend_LR_{best_w_lr:.1f}_HGB_{w_hgb:.1f}_{best_mode}",
+      model_type=f"JointBlend_LR_{best_w_lr:.2f}_HGB_{w_hgb:.2f}_{best_mode}",
       preprocessing_tag=PREPROCESSING_TAG,
-      val_auc=best_blend_auc,
+      val_auc=winner["mean_auc"],
       best_params={
           "w_lr": best_w_lr,
           "w_hgb": w_hgb,
           "blend_mode": best_mode,
           "holdout_2020_auc": round(float(test_auc), 4),
           "lr": BEST_LR_PARAMS,
-          "hgb": BEST_HGB_PARAMS,
+          "hgb": best_hgb_params,
       },
+  )
+
+  # --- FINAL ARTIFACT (FULL TRAIN DATA) ---
+  s_map_full, c_map_full, i_map_full, prior_full = compute_target_maps(df, Y_all)
+  X_lr_full, num_cols, binary_cols, X_hgb_full, hgb_cols = build_feature_sets(
+      df, s_map_full, c_map_full, i_map_full, prior_full
   )
 
   final_scaler = StandardScaler()
   X_full_lr_mat = np.hstack([
-      final_scaler.fit_transform(X_lr_all[num_cols]),
-      X_lr_all[binary_cols].values,
+      final_scaler.fit_transform(X_lr_full[num_cols]),
+      X_lr_full[binary_cols].values,
   ])
-  final_lr = LogisticRegression(
-      **BEST_LR_PARAMS, max_iter=2000, random_state=42
-  ).fit(X_full_lr_mat, Y_all)
-
-  final_hgb = HistGradientBoostingClassifier(
-      **BEST_HGB_PARAMS, categorical_features=HGB_CAT_COLS, random_state=42
-  ).fit(X_hgb_all, Y_all)
+  final_lr = LogisticRegression(**BEST_LR_PARAMS, max_iter=2000, random_state=42).fit(
+      X_full_lr_mat, Y_all
+  )
+  final_hgb = HistGradientBoostingClassifier(**best_hgb_params, random_state=42).fit(
+      X_hgb_full, Y_all
+  )
 
   model_artifact = {
       "lr_model": final_lr,
@@ -265,7 +342,10 @@ def main():
       "lr_num_cols": num_cols,
       "lr_binary_cols": binary_cols,
       "hgb_cols": hgb_cols,
-      "hgb_cat_cols": HGB_CAT_COLS,
+      "season_map": s_map_full,
+      "cluster_map": c_map_full,
+      "inter_map": i_map_full,
+      "target_prior": prior_full,
   }
 
   args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -275,5 +355,5 @@ def main():
 
 if __name__ == "__main__":
   main()
+# python train.py --data ../../data/classification_task1_train.csv --output ../best_model/model.pkl
 
-# python train.py --data ../../data/classification_task1_train.csv --output ../best_model/model.pkl 
