@@ -251,8 +251,8 @@ def main():
     )
 
     # Pick validation and test years manually
-    val_years = [2013, 2016, 2017, 2018, 2019,]
-    test_years = [2016, 2017, 2018, 2019,]
+    val_years = [2013, 2016, 2018, 2019,]
+    test_years = [2016, 2018, 2019,]
 
     outer_results = []
     all_test_true = []
