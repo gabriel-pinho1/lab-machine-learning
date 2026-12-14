@@ -352,3 +352,16 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 # python train_HGB.py --data ../../data/classification_task2_train.csv --output ../best_model/model_hgb.pkl
+
+# Leitura dos dados e cria splits temporais para validação
+# Enenharia de features
+# Igual ao RF, com a diferença de que apenas retém os lags 0, 3, 7, 14, 21 e 30 do SST e UI
+
+# Treina um único modelo global, com NaNs
+# Atribui a cada classe um peso inversamente proporcional à sua frequência, elevado a uma potência 
+# Grid search, testando múltiplos parâmetros da HGB com o objetivo de maximizar a mesma métrica da RF (0.85 BAcc + 0.15 Macro_F1)
+# Guarda as previsões dos anos de validação
+# Treina o modelo com os dados todos
+
+# Testa expoentes diferentes sobre as probabilidades das classes para as aproximar, como no RF
+# Depois corre um loop para obter os pesos a multiplicar sobre as probabilidades para maximizar a BAcc
