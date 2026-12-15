@@ -5,16 +5,106 @@ from pathlib import Path
 import pickle
 import time
 
-from aux import log_experiment, month_sine, read_table, trimester_sine
+from aux import log_experiment, missing_value_count, month_sine, read_table, trimester_sine
 from joblib import Parallel, delayed
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.metrics import balanced_accuracy_score, confusion_matrix, f1_score
+from sklearn.metrics import balanced_accuracy_score, confusion_matrix
+
+
+class OrdinalHGBClassifier:
+    """
+    Classificador Ordinal Acumulado (Frank & Hall) sobre HistGradientBoostingClassifier.
+    Treina 3 cabeças binarias para P(Y >= 1), P(Y >= 2) e P(Y >= 3) e reconstrói
+    as 4 probabilidades de classe [p0, p1, p2, p3] com garantia de monotonicidade.
+    Nota: se carregares o .pkl num script externo (ex: my_model.py), copia esta classe
+    para o aux.py para que o pickle a encontre durante o carregamento.
+    """
+
+    def __init__(
+        self,
+        learning_rate: float = 0.04,
+        max_iter: int = 100,
+        max_depth: int = 3,
+        max_leaf_nodes: int = 8,
+        min_samples_leaf: int = 10,
+        l2_regularization: float = 1.5,
+        max_bins: int = 64,
+        max_features: float = 0.4,
+        weight_power: float = 0.0,
+        random_state: int = 42,
+    ) -> None:
+        self.learning_rate = learning_rate
+        self.max_iter = max_iter
+        self.max_depth = max_depth
+        self.max_leaf_nodes = max_leaf_nodes
+        self.min_samples_leaf = min_samples_leaf
+        self.l2_regularization = l2_regularization
+        self.max_bins = max_bins
+        self.max_features = max_features
+        self.weight_power = weight_power
+        self.random_state = random_state
+        self.classes_ = np.array([0, 1, 2, 3])
+        self.estimators_: list[HistGradientBoostingClassifier | float] = []
+
+    def _binary_sample_weights(self, y_bin: np.ndarray) -> np.ndarray | None:
+        if self.weight_power <= 0.0:
+            return None
+        counts = np.bincount(y_bin, minlength=2).astype(float)
+        counts = np.maximum(counts, 1.0)
+        weights = (len(y_bin) / (2.0 * counts)) ** self.weight_power
+        return weights[y_bin]
+
+    def fit(self, X: pd.DataFrame, y: np.ndarray) -> OrdinalHGBClassifier:
+        self.estimators_ = []
+        for threshold in (1, 2, 3):
+            y_bin = (y >= threshold).astype(int)
+            if len(np.unique(y_bin)) < 2:
+                self.estimators_.append(float(y_bin[0]))
+                continue
+
+            sw = self._binary_sample_weights(y_bin)
+            clf = HistGradientBoostingClassifier(
+                learning_rate=self.learning_rate,
+                max_iter=self.max_iter,
+                max_depth=self.max_depth,
+                max_leaf_nodes=self.max_leaf_nodes,
+                min_samples_leaf=self.min_samples_leaf,
+                l2_regularization=self.l2_regularization,
+                max_bins=self.max_bins,
+                max_features=self.max_features,
+                early_stopping=False,
+                random_state=self.random_state + threshold,
+            )
+            clf.fit(X, y_bin, sample_weight=sw)
+            self.estimators_.append(clf)
+        return self
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        p_ge = []
+        for est in self.estimators_:
+            if isinstance(est, float):
+                p_ge.append(np.full(len(X), est, dtype=float))
+            else:
+                p_ge.append(est.predict_proba(X)[:, 1])
+
+        # Enforce cumulative monotonicity: P(Y >= 1) >= P(Y >= 2) >= P(Y >= 3)
+        p_ge1 = p_ge[0]
+        p_ge2 = np.minimum(p_ge1, p_ge[1])
+        p_ge3 = np.minimum(p_ge2, p_ge[2])
+
+        p0 = 1.0 - p_ge1
+        p1 = p_ge1 - p_ge2
+        p2 = p_ge2 - p_ge3
+        p3 = p_ge3
+
+        probs = np.clip(np.column_stack([p0, p1, p2, p3]), 0.0, 1.0)
+        row_sums = np.sum(probs, axis=1, keepdims=True)
+        return np.where(row_sums > 0, probs / row_sums, 0.25)
 
 
 def engineer_features_hgb(df: pd.DataFrame) -> pd.DataFrame:
-    # Copy of original data
     df = df.copy()
 
     # Cyclical variables
@@ -36,10 +126,9 @@ def engineer_features_hgb(df: pd.DataFrame) -> pd.DataFrame:
     df["CHL_valid"] = df["CHL_lag0"].notna().astype(float)
     df["PHYTO_valid"] = df["DIATO_lag0"].notna().astype(float)
 
-    # Relevant biological variables without duplicated NANO and PICO columns
+    # Biological variables (excluding duplicated NANO and PICO columns with r = 1.0)
     bio_vars = ["CHL", "DIATO", "DINO", "HAPTO", "GREEN", "PROKAR", "PROCHLO", "MICRO"]
 
-    # Rolling means (7, 15, 30 days) and 30-day valid observation counts
     new_features = {}
     for var in bio_vars:
         cols_7 = [f"{var}_lag{i}" for i in range(8) if f"{var}_lag{i}" in df.columns]
@@ -55,8 +144,12 @@ def engineer_features_hgb(df: pd.DataFrame) -> pd.DataFrame:
     new_features["CHL_valid_count30"] = df[chl_cols_30].notna().sum(axis=1).astype(float)
     new_features["PHYTO_valid_count30"] = df[phyto_cols_30].notna().sum(axis=1).astype(float)
 
-    # Physical and biological interaction features
+    # Ecological dominance, growth trend (recent 7d vs 30d baseline), and physical interactions
     new_features["CHL_x_DIATO"] = new_features["CHL_mean7"] * new_features["DIATO_mean7"]
+    new_features["DIATO_ratio7"] = new_features["DIATO_mean7"] / (new_features["CHL_mean7"] + 1e-5)
+    new_features["CHL_trend"] = new_features["CHL_mean7"] - new_features["CHL_mean30"]
+    new_features["DIATO_trend"] = new_features["DIATO_mean7"] - new_features["DIATO_mean30"]
+
     if "SST_lag0" in df.columns and "SST_lag7" in df.columns:
         new_features["SST_diff_7"] = df["SST_lag0"] - df["SST_lag7"]
     if "SST_lag0" in df.columns and "SST_lag15" in df.columns:
@@ -70,8 +163,7 @@ def engineer_features_hgb(df: pd.DataFrame) -> pd.DataFrame:
 
     df = pd.concat([df, pd.DataFrame(new_features, index=df.index)], axis=1)
 
-    # For HGB (which evaluates all features at every split without column subsampling),
-    # keeping all 46 collinear SST/UI lags adds noise. Keep only key weekly checkpoints.
+    # Keep only key weekly checkpoints for SST/UI and lag0 for biological variables
     keep_phys_lags = {0, 3, 7, 14, 21, 30}
     cols_to_drop = []
     for c in df.columns:
@@ -93,198 +185,87 @@ def engineer_features_hgb(df: pd.DataFrame) -> pd.DataFrame:
     return df.drop(columns=[c for c in all_drop if c in df.columns])
 
 
-def compute_smoothed_sample_weights(y: np.ndarray, power: float = 0.65) -> np.ndarray:
-    # Smoothed inverse class frequency weights prevent boosting gradients from exploding on rare classes
-    counts = np.bincount(y, minlength=4).astype(float)
-    counts = np.maximum(counts, 1.0)
-    weights_per_class = (len(y) / (4.0 * counts)) ** power
-    return weights_per_class[y]
+def _search_best_weights(
+    y_true: np.ndarray, y_probs: np.ndarray, weight_grid: np.ndarray, batch_size: int = 512
+) -> np.ndarray:
+    counts = np.bincount(y_true, minlength=4)
+    n_present = max(1, int((counts > 0).sum()))
+    class_weights = np.where(counts > 0, 1.0 / (n_present * np.maximum(counts, 1)), 0.0)
+    sample_weights = class_weights[y_true]
+
+    best_score = -1.0
+    best_w = weight_grid[0]
+
+    for start in range(0, len(weight_grid), batch_size):
+        W = weight_grid[start : start + batch_size]
+        preds = np.argmax(y_probs[:, None, :] * W[None, :, :], axis=2)
+        scores = sample_weights @ (preds == y_true[:, None])
+
+        idx = int(np.argmax(scores))
+        if scores[idx] > best_score:
+            best_score = float(scores[idx])
+            best_w = W[idx]
+
+    return best_w
 
 
-def selection_metric(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    bacc = balanced_accuracy_score(y_true, y_pred)
-    macro_f1 = f1_score(y_true, y_pred, average="macro", zero_division=0)
-    return 0.85 * bacc + 0.15 * macro_f1
+def tune_class_multipliers_grid(y_true: np.ndarray, y_probs: np.ndarray) -> np.ndarray:
+    # Calibracao limpa sem gamma: apenas multiplicadores w com piso w1 >= 1.2
+    g1 = np.geomspace(1.2, 6.0, 15)
+    g2 = np.geomspace(0.8, 5.0, 15)
+    g3 = np.geomspace(0.8, 5.0, 15)
+    w1_m, w2_m, w3_m = np.meshgrid(g1, g2, g3, indexing="ij")
+    coarse_W = np.column_stack([np.ones(w1_m.size), w1_m.ravel(), w2_m.ravel(), w3_m.ravel()])
+    best_w = _search_best_weights(y_true, y_probs, coarse_W)
+
+    f1, f2, f3 = np.meshgrid(
+        np.linspace(max(1.2, best_w[1] * 0.70), min(6.0, best_w[1] * 1.30), 11),
+        np.linspace(max(0.8, best_w[2] * 0.70), min(5.0, best_w[2] * 1.30), 11),
+        np.linspace(max(0.8, best_w[3] * 0.70), min(5.0, best_w[3] * 1.30), 11),
+        indexing="ij",
+    )
+    fine_W = np.column_stack([np.ones(f1.size), f1.ravel(), f2.ravel(), f3.ravel()])
+    return _search_best_weights(y_true, y_probs, fine_W)
 
 
-def _fast_bacc_from_masks(
-    preds: np.ndarray,
-    class_masks: list[np.ndarray],
-    class_counts: np.ndarray,
-) -> float:
-    recalls = [
-        np.sum(preds[m] == c) / class_counts[c]
-        for c, m in enumerate(class_masks)
-        if class_counts[c] > 0
-    ]
-    return float(np.mean(recalls))
-
-
-def tune_calibrated_multipliers(
-    y_true: np.ndarray,
-    y_probs: np.ndarray,
-) -> tuple[float, np.ndarray]:
-    # Tunes a probability sharpening/flattening exponent (gamma) plus class multipliers
-    # Softmax outputs in boosting are often overconfident; gamma < 1 lifts rare class probabilities
-    class_masks = [y_true == c for c in range(4)]
-    class_counts = np.array([np.sum(m) for m in class_masks], dtype=float)
-
-    best_gamma = 1.0
-    best_w = np.array([1.0, 1.0, 1.0, 1.0])
-    best_score = _fast_bacc_from_masks(np.argmax(y_probs, axis=1), class_masks, class_counts)
-
-    grid_1 = np.geomspace(0.8, 10.0, 14)
-
-    for gamma in [0.5, 0.75, 1.0]:
-        scaled_probs = np.power(np.clip(y_probs, 1e-6, 1.0), gamma)
-
-        def _eval_w1_slice(w1: float) -> tuple[float, np.ndarray]:
-            local_score = -1.0
-            local_w = np.array([1.0, w1, 1.0, 1.0])
-            for w2 in grid_1:
-                for w3 in grid_1:
-                    w = np.array([1.0, w1, w2, w3])
-                    preds = np.argmax(scaled_probs * w, axis=1)
-                    score = _fast_bacc_from_masks(preds, class_masks, class_counts)
-                    if score > local_score:
-                        local_score = score
-                        local_w = w
-            return local_score, local_w
-
-        coarse_results = Parallel(n_jobs=-1)(delayed(_eval_w1_slice)(w1) for w1 in grid_1)
-        for score, w in coarse_results:
-            if score > best_score:
-                best_score = score
-                best_gamma = gamma
-                best_w = w
-
-    # Fine tuning around the best gamma and weights
-    scaled_best = np.power(np.clip(y_probs, 1e-6, 1.0), best_gamma)
-    fine_w1 = np.linspace(best_w[1] * 0.75, best_w[1] * 1.25, 9)
-    fine_w2 = np.linspace(best_w[2] * 0.75, best_w[2] * 1.25, 9)
-    fine_w3 = np.linspace(best_w[3] * 0.75, best_w[3] * 1.25, 9)
-
-    def _eval_fine_slice(w1: float) -> tuple[float, np.ndarray]:
-        local_score = -1.0
-        local_w = np.array([1.0, w1, best_w[2], best_w[3]])
-        for w2 in fine_w2:
-            for w3 in fine_w3:
-                w = np.array([1.0, w1, w2, w3])
-                preds = np.argmax(scaled_best * w, axis=1)
-                score = _fast_bacc_from_masks(preds, class_masks, class_counts)
-                if score > local_score:
-                    local_score = score
-                    local_w = w
-        return local_score, local_w
-
-    fine_results = Parallel(n_jobs=-1)(delayed(_eval_fine_slice)(w1) for w1 in fine_w1)
-    for score, w in fine_results:
-        if score > best_score:
-            best_score = score
-            best_w = w
-
-    return best_gamma, best_w
-
-
-# Optimized HGB: Global model with smoothed sample weights and coarse histogram bins (max_bins=32/64)
-def run_optimized_hgb_global(
+def _evaluate_cfg_hgb(
+    cfg: dict,
     X_all: pd.DataFrame,
     Y_all: pd.Series,
-    clusters_all: np.ndarray,
-    cv_splits: list,
+    inner_splits: list[tuple[int, np.ndarray, np.ndarray]],
     random_state: int = 42,
 ):
-    param_grid = [
-        {
-            "learning_rate": lr,
-            "max_iter": iters,
-            "max_leaf_nodes": leaves,
-            "min_samples_leaf": min_leaf,
-            "l2_regularization": l2,
-            "max_bins": bins,
-            "weight_power": wp,
-        }
-        for lr in [0.03, 0.05]
-        for iters in [100, 180]
-        for leaves in [6, 12]
-        for min_leaf in [12, 20]
-        for l2 in [1.5, 4.0]
-        for bins in [32, 64]
-        for wp in [0.5, 0.75]
-    ]
+    oof_true, oof_probs = [], []
 
-    def _eval_cfg(cfg: dict) -> tuple[float, dict]:
-        wp = cfg["weight_power"]
-        hgb_params = {k: v for k, v in cfg.items() if k != "weight_power"}
-        oof_true, oof_pred, oof_clusters = [], [], []
-
-        for train_idx, val_idx in cv_splits:
-            y_tr = Y_all.iloc[train_idx].values
-            sw = compute_smoothed_sample_weights(y_tr, power=wp)
-
-            clf = HistGradientBoostingClassifier(
-                early_stopping=False,
-                random_state=random_state,
-                **hgb_params,
-            )
-            clf.fit(X_all.iloc[train_idx], y_tr, sample_weight=sw)
-            oof_true.append(Y_all.iloc[val_idx].values)
-            oof_pred.append(clf.predict(X_all.iloc[val_idx]))
-            oof_clusters.append(clusters_all[val_idx])
-
-        y_t = np.concatenate(oof_true)
-        y_p = np.concatenate(oof_pred)
-        c_all = np.concatenate(oof_clusters)
-
-        cluster_scores = []
-        for c_id in [0, 2, 4, 5]:
-            mask = c_all == c_id
-            if np.sum(mask) > 0:
-                cluster_scores.append(selection_metric(y_t[mask], y_p[mask]))
-
-        return float(np.mean(cluster_scores)), cfg
-
-    grid_results = Parallel(n_jobs=-1)(delayed(_eval_cfg)(cfg) for cfg in param_grid)
-    _, best_cfg = max(grid_results, key=lambda item: item[0])
-
-    best_wp = best_cfg["weight_power"]
-    best_hgb_params = {k: v for k, v in best_cfg.items() if k != "weight_power"}
-
-    all_y_true, all_y_probs = [], []
-    for train_idx, val_idx in cv_splits:
+    for _, train_idx, val_idx in inner_splits:
         y_tr = Y_all.iloc[train_idx].values
-        sw = compute_smoothed_sample_weights(y_tr, power=best_wp)
+        clf = OrdinalHGBClassifier(random_state=random_state, **cfg)
+        clf.fit(X_all.iloc[train_idx], y_tr)
+        oof_true.append(Y_all.iloc[val_idx].values)
+        oof_probs.append(clf.predict_proba(X_all.iloc[val_idx]))
 
-        model = HistGradientBoostingClassifier(
-            early_stopping=False,
-            random_state=random_state,
-            **best_hgb_params,
-        )
-        model.fit(X_all.iloc[train_idx], y_tr, sample_weight=sw)
-        all_y_true.append(Y_all.iloc[val_idx].values)
-        all_y_probs.append(model.predict_proba(X_all.iloc[val_idx]))
+    y_true_oof = np.concatenate(oof_true)
+    y_probs_oof = np.concatenate(oof_probs, axis=0)
 
-    y_true_oof = np.concatenate(all_y_true)
-    y_probs_oof = np.concatenate(all_y_probs, axis=0)
-    best_gamma, best_multipliers = tune_calibrated_multipliers(y_true_oof, y_probs_oof)
-
-    # Final training on 100% of available data
-    sw_full = compute_smoothed_sample_weights(Y_all.values, power=best_wp)
-    final_model = HistGradientBoostingClassifier(
-        early_stopping=False,
-        random_state=random_state,
-        **best_hgb_params,
+    multipliers = tune_class_multipliers_grid(y_true_oof, y_probs_oof)
+    tuned_oof_bacc = balanced_accuracy_score(
+        y_true_oof, np.argmax(y_probs_oof * multipliers, axis=1)
     )
-    final_model.fit(X_all, Y_all.values, sample_weight=sw_full)
+    return cfg, float(tuned_oof_bacc), multipliers
 
-    artifact = {
-        "mode": "single_model_calibrated",
-        "model": final_model,
-        "cols": list(X_all.columns),
-        "prob_gamma": best_gamma,
-        "class_multipliers": best_multipliers,
-    }
-    return artifact, best_cfg, y_true_oof, y_probs_oof, best_gamma, best_multipliers
+
+def tune_hyperparameters_hgb(
+    X_all: pd.DataFrame,
+    Y_all: pd.Series,
+    inner_splits: list[tuple[int, np.ndarray, np.ndarray]],
+    param_grid: list[dict],
+    n_jobs: int = -1,
+):
+    results = Parallel(n_jobs=n_jobs)(
+        delayed(_evaluate_cfg_hgb)(cfg, X_all, Y_all, inner_splits)
+        for cfg in param_grid
+    )
+    return max(results, key=lambda r: r[1])
 
 
 def main() -> None:
@@ -297,54 +278,181 @@ def main() -> None:
     df = read_table(args.data)
     Y_all = df["PN"]
     clusters_all = df["spatial_cluster"].values
+    years = df["Date"].dt.year.values
     X_all = engineer_features_hgb(df)
+    X_all = missing_value_count(X_all)
 
-    cv_years = df["Date"].dt.year.values
-    validation_years = [2016, 2018, 2019]
-    custom_cv_splits = [
-        (np.where(cv_years < yr)[0], np.where(cv_years == yr)[0])
-        for yr in validation_years
-    ]
-
-    artifact, best_cfg, y_true_oof, y_probs_oof, best_gamma, best_multipliers = (
-        run_optimized_hgb_global(X_all, Y_all, clusters_all, custom_cv_splits)
+    PREPROCESSING_TAG = (
+        "Ordinal-HGB (3 cumulative heads) + max_features[0.3,0.5] + max_depth[3,4] + "
+        "CHL/DIATO_trend + DIATO_ratio7 + missing_value_count + "
+        "light weight_power[0.0,0.35] + no gamma + OOF multipliers (w1>=1.2) + nested CV"
     )
 
-    y_pred_raw = np.argmax(y_probs_oof, axis=1)
-    scaled_probs = np.power(np.clip(y_probs_oof, 1e-6, 1.0), best_gamma)
-    y_pred_tuned = np.argmax(scaled_probs * best_multipliers, axis=1)
+    # 64 configuracoes estocasticas regularizadas (3 cabecas ordinais por configuracao)
+    param_grid = [
+        {
+            "learning_rate": lr,
+            "max_iter": iters,
+            "max_depth": depth,
+            "max_leaf_nodes": 8,
+            "min_samples_leaf": min_leaf,
+            "l2_regularization": 1.5,
+            "max_bins": 64,
+            "max_features": mf,
+            "weight_power": wp,
+        }
+        for lr in [0.03, 0.05]
+        for iters in [80, 140]
+        for depth in [3, 4]
+        for min_leaf in [5, 12]
+        for mf in [0.3, 0.5]
+        for wp in [0.0, 0.35]
+    ]
 
-    raw_bacc = balanced_accuracy_score(y_true_oof, y_pred_raw)
-    tuned_bacc = balanced_accuracy_score(y_true_oof, y_pred_tuned)
+    val_years = [2013, 2016, 2018, 2019]
+    test_years = [2016, 2018, 2019]
+    random_state = 42
 
-    print("=" * 55)
-    print(f"Elapsed Time                       : {time.time() - t0:.1f}s")
-    print(f"BAcc Validacao sem calibracao      : {raw_bacc:.4f}")
-    print(f"BAcc Validacao com calibracao      : {tuned_bacc:.4f}")
-    print(f"Gamma aprendido                    : {best_gamma:.2f}")
-    print(f"Multiplicadores aprendidos         : {np.round(best_multipliers, 3)}")
-    print("=" * 55)
+    outer_results = []
+    all_test_true = []
+    all_test_pred_tuned = []
+    all_test_clusters = []
 
-    print("\nMatriz de Confusao Validacao HGB Otimizado (Recall por classe):")
+    for test_yr in test_years:
+        inner_val_years = [yr for yr in val_years if yr != test_yr]
+        if not inner_val_years:
+            raise ValueError(f"No validation years remaining when holding out test year {test_yr}.")
+
+        inner_splits = [
+            (
+                yr,
+                np.where((years != test_yr) & (years != yr))[0],
+                np.where(years == yr)[0],
+            )
+            for yr in inner_val_years
+        ]
+
+        best_cfg, inner_val_bacc, best_multipliers = tune_hyperparameters_hgb(
+            X_all, Y_all, inner_splits, param_grid
+        )
+
+        # Avaliacao exterior no ano test_yr completamente isolado
+        test_mask = years == test_yr
+        y_tr_outer = Y_all.iloc[~test_mask].values
+
+        outer_model = OrdinalHGBClassifier(random_state=random_state, **best_cfg)
+        outer_model.fit(X_all.iloc[~test_mask], y_tr_outer)
+
+        probs_test = outer_model.predict_proba(X_all.iloc[test_mask])
+
+        y_te_true = Y_all.iloc[test_mask].values
+        y_te_pred_raw = np.argmax(probs_test, axis=1)
+        y_te_pred_tuned = np.argmax(probs_test * best_multipliers, axis=1)
+
+        raw_test_bacc = balanced_accuracy_score(y_te_true, y_te_pred_raw)
+        tuned_test_bacc = balanced_accuracy_score(y_te_true, y_te_pred_tuned)
+
+        all_test_true.append(y_te_true)
+        all_test_pred_tuned.append(y_te_pred_tuned)
+        all_test_clusters.append(clusters_all[test_mask])
+
+        outer_results.append({
+            "test_year": test_yr,
+            "n_samples": len(y_te_true),
+            "inner_val_bacc": inner_val_bacc,
+            "raw_test_bacc": raw_test_bacc,
+            "tuned_test_bacc": tuned_test_bacc,
+            "best_cfg": best_cfg,
+            "multipliers": best_multipliers,
+        })
+
+        print(
+            f"Test Year {test_yr} (n={len(y_te_true)}) | "
+            f"Raw Test BAcc: {raw_test_bacc:.4f} | "
+            f"Tuned Test BAcc: {tuned_test_bacc:.4f} | "
+            f"Multipliers: {np.round(best_multipliers, 3)} | "
+            f"Params: {best_cfg}"
+        )
+
+    total_test_samples = sum(r["n_samples"] for r in outer_results)
+    nested_raw_test_bacc = sum(
+        (r["n_samples"] / total_test_samples) * r["raw_test_bacc"] for r in outer_results
+    )
+    nested_tuned_test_bacc = sum(
+        (r["n_samples"] / total_test_samples) * r["tuned_test_bacc"] for r in outer_results
+    )
+
+    best_fold = max(outer_results, key=lambda r: r["inner_val_bacc"])
+    final_cfg = best_fold["best_cfg"]
+    final_multipliers = best_fold["multipliers"]
+
+    y_true_test_all = np.concatenate(all_test_true)
+    y_pred_test_all = np.concatenate(all_test_pred_tuned)
+    clusters_test_all = np.concatenate(all_test_clusters)
     labels = [0, 1, 2, 3]
-    print(pd.DataFrame(
-        confusion_matrix(y_true_oof, y_pred_tuned, labels=labels, normalize="true"),
-        index=[f"Real_{i}" for i in labels],
-        columns=[f"Prev_{i}" for i in labels],
-    ).round(3), "\n")
+
+    print("\n=== Nested Test Summary (Stochastic Ordinal-HGB Classifier) ===")
+    print(f"Elapsed Time             : {time.time() - t0:.1f}s")
+    print(f"Weighted Raw Test BAcc   : {nested_raw_test_bacc:.4f}")
+    print(f"Weighted Tuned Test BAcc : {nested_tuned_test_bacc:.4f}")
+    print(f"Final Hyperparameters    : {final_cfg}")
+    print(f"Final Multipliers        : {np.round(final_multipliers, 3)}")
+
+    print("\n--- Overall Test Confusion Matrix (Tuned Recall / Row-Normalized) ---")
+    print(
+        pd.DataFrame(
+            confusion_matrix(
+                y_true_test_all, y_pred_test_all, labels=labels, normalize="true"
+            ),
+            index=[f"True_{i}" for i in labels],
+            columns=[f"Pred_{i}" for i in labels],
+        ).round(3),
+        "\n",
+    )
+
+    for cluster_id in sorted(np.unique(clusters_test_all)):
+        c_mask = clusters_test_all == cluster_id
+        y_true_c = y_true_test_all[c_mask]
+        y_pred_c = y_pred_test_all[c_mask]
+        c_bacc = balanced_accuracy_score(y_true_c, y_pred_c)
+
+        print(
+            f"--- Test Confusion Matrix - Cluster {cluster_id} "
+            f"(n={c_mask.sum()}, Tuned BAcc={c_bacc:.4f}) ---"
+        )
+        print(
+            pd.DataFrame(
+                confusion_matrix(
+                    y_true_c, y_pred_c, labels=labels, normalize="true"
+                ),
+                index=[f"True_{i}" for i in labels],
+                columns=[f"Pred_{i}" for i in labels],
+            ).round(3),
+            "\n",
+        )
+
+    # Treino final em 100% dos dados com os hiperparametros vencedores
+    final_model = OrdinalHGBClassifier(random_state=random_state, **final_cfg)
+    final_model.fit(X_all, Y_all.values)
+
+    model_artifact = {
+        "model": final_model,
+        "cols": list(X_all.columns),
+        "class_multipliers": final_multipliers,
+    }
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with open(args.output, "wb") as f:
-        pickle.dump(artifact, f)
+        pickle.dump(model_artifact, f)
 
     log_experiment(
-        model_type="HistGradientBoostingClassifier",
-        preprocessing_tag="HGB coarse bins (32/64) + checkpoint lags + smoothed sample_weight + gamma calibration",
-        val_bacc=tuned_bacc,
+        model_type="OrdinalHistGradientBoostingClassifier",
+        preprocessing_tag=PREPROCESSING_TAG,
+        val_bacc=nested_tuned_test_bacc,
         best_params={
-            "gamma": best_gamma,
-            "multipliers": [round(float(x), 4) for x in best_multipliers],
-            **best_cfg,
+            "random_state": random_state,
+            "multipliers": [round(float(x), 4) for x in final_multipliers],
+            **final_cfg,
         },
     )
 
@@ -352,16 +460,3 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 # python train_HGB.py --data ../../data/classification_task2_train.csv --output ../best_model/model_hgb.pkl
-
-# Leitura dos dados e cria splits temporais para validação
-# Enenharia de features
-# Igual ao RF, com a diferença de que apenas retém os lags 0, 3, 7, 14, 21 e 30 do SST e UI
-
-# Treina um único modelo global, com NaNs
-# Atribui a cada classe um peso inversamente proporcional à sua frequência, elevado a uma potência 
-# Grid search, testando múltiplos parâmetros da HGB com o objetivo de maximizar a mesma métrica da RF (0.85 BAcc + 0.15 Macro_F1)
-# Guarda as previsões dos anos de validação
-# Treina o modelo com os dados todos
-
-# Testa expoentes diferentes sobre as probabilidades das classes para as aproximar, como no RF
-# Depois corre um loop para obter os pesos a multiplicar sobre as probabilidades para maximizar a BAcc
