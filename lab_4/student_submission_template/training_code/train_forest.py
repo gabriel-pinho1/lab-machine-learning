@@ -13,32 +13,28 @@ from sklearn.metrics import balanced_accuracy_score, confusion_matrix
 from sklearn.model_selection import ParameterGrid
 
 FIXED_GAMMA = 0.75
-MIN_THRESHOLD_GAP = 0.05
 
 
 def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-
-    # Cyclical variables
     df = month_sine(df)
     df = trimester_sine(df)
 
-    doy = df["Date"].dt.dayofyear
-    df["YDOY_sin"] = np.sin(2 * np.pi * doy / 365.25)
-    df["YDOY_cos"] = np.cos(2 * np.pi * doy / 365.25)
-
-    # One-hot encoding for spatial cluster and season
     for c in range(6):
         df[f"cluster_{c}"] = (df["spatial_cluster"] == c).astype(float)
 
     for s in ["Winter", "Spring", "Summer", "Fall"]:
         df[f"season_{s}"] = (df["Season"] == s).astype(float)
 
+    doy = df["Date"].dt.dayofyear
+    df["YDOY_sin"] = np.sin(2 * np.pi * doy / 365.25)
+    df["YDOY_cos"] = np.cos(2 * np.pi * doy / 365.25)
+
     # Satellite availability flags
     df["CHL_valid"] = df["CHL_lag0"].notna().astype(float)
     df["PHYTO_valid"] = df["DIATO_lag0"].notna().astype(float)
 
-    # Biological variables (excluding duplicated NANO and PICO columns with r = 1.0)
+    # Biological variables (excluding NANO and PICO duplicates with r = 1.0)
     bio_vars = ["CHL", "DIATO", "DINO", "HAPTO", "GREEN", "PROKAR", "PROCHLO", "MICRO"]
 
     new_features = {}
@@ -52,7 +48,7 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
         new_features[f"{var}_mean30"] = df[cols_30].mean(axis=1)
 
     chl_cols_30 = [f"CHL_lag{i}" for i in range(31) if f"CHL_lag{i}" in df.columns]
-    phyto_cols_30 = [f"DIATO_lag{i}" for i in range(31) if f"DIATO_lag{i}" in df.columns]
+    phyto_cols_30 = [f"DIATO_lag{i}" for i in range(31) if f"{var}_lag{i}" in df.columns]
     new_features["CHL_valid_count30"] = df[chl_cols_30].notna().sum(axis=1).astype(float)
     new_features["PHYTO_valid_count30"] = df[phyto_cols_30].notna().sum(axis=1).astype(float)
 
@@ -60,19 +56,13 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     new_features["CHL_x_DIATO"] = new_features["CHL_mean7"] * new_features["DIATO_mean7"]
     if "SST_lag0" in df.columns and "SST_lag7" in df.columns:
         new_features["SST_diff_7"] = df["SST_lag0"] - df["SST_lag7"]
-    if "SST_lag0" in df.columns and "SST_lag15" in df.columns:
-        new_features["SST_diff_15"] = df["SST_lag0"] - df["SST_lag15"]
     ui_cols_15 = [f"UI_lag{i}" for i in range(16) if f"UI_lag{i}" in df.columns]
     if ui_cols_15:
         new_features["UI_sum_15"] = df[ui_cols_15].sum(axis=1)
-    ui_cols_30 = [f"UI_lag{i}" for i in range(31) if f"UI_lag{i}" in df.columns]
-    if ui_cols_30:
-        new_features["UI_sum_30"] = df[ui_cols_30].sum(axis=1)
 
     df = pd.concat([df, pd.DataFrame(new_features, index=df.index)], axis=1)
 
-    # Keep only key weekly checkpoints for SST/UI and lag0 for biological variables
-    keep_phys_lags = {0, 3, 7, 14, 21, 30}
+    # Drop uncertainties, duplicated NANO/PICO columns, and sparse biological lags > 0
     cols_to_drop = []
     for c in df.columns:
         if "_uncertainty" in c:
@@ -81,10 +71,7 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
             cols_to_drop.append(c)
         elif "_lag" in c:
             lag_num = int(c.split("_lag")[1])
-            if c.startswith(("SST_", "UI_")):
-                if lag_num not in keep_phys_lags:
-                    cols_to_drop.append(c)
-            elif lag_num > 0:
+            if not c.startswith(("SST_", "UI_")) and lag_num > 0:
                 cols_to_drop.append(c)
 
     meta_cols = ["Date", "PN", "Year", "Month", "Day", "YDOY", "Season", "spatial_cluster"]
@@ -117,7 +104,6 @@ def _search_best_thresholds(
     y_true: np.ndarray,
     scores_s: np.ndarray,
     candidate_grid: np.ndarray,
-    min_gap: float = MIN_THRESHOLD_GAP,
     batch_size: int = 512,
 ) -> np.ndarray:
     M = len(candidate_grid)
@@ -131,23 +117,10 @@ def _search_best_thresholds(
 
     # Matriz binaria (N, M): True se score_i >= threshold_m
     B = (scores_s[:, None] >= candidate_grid[None, :]).astype(np.int8)
-
-    triples_list = [
-        (i, j, k)
-        for i in range(M)
-        for j in range(i + 1, M)
-        if candidate_grid[j] - candidate_grid[i] >= min_gap
-        for k in range(j + 1, M)
-        if candidate_grid[k] - candidate_grid[j] >= min_gap
-    ]
-    if not triples_list:
-        triples_list = [
-            (i, j, k)
-            for i in range(M)
-            for j in range(i + 1, M)
-            for k in range(j + 1, M)
-        ]
-    triples = np.array(triples_list, dtype=np.int32)
+    triples = np.array(
+        [(i, j, k) for i in range(M) for j in range(i + 1, M) for k in range(j + 1, M)],
+        dtype=np.int32,
+    )
 
     best_score = -1.0
     best_t = np.array([candidate_grid[0], candidate_grid[M // 2], candidate_grid[-1]])
@@ -290,8 +263,8 @@ def main() -> None:
     X_all = engineer_features(df)
 
     PREPROCESSING_TAG = (
-        f"single global RF + bio lag0 & rolling7_15_30 + weekly phys lags (0,3,7,14,21,30) + "
-        f"ordinal E[y] thresholds (gamma={FIXED_GAMMA}, min_gap={MIN_THRESHOLD_GAP}) + nested CV"
+        f"single global RF + bio lag0 & rolling7_15_30 + interactions + "
+        f"ordinal E[y] thresholds (gamma={FIXED_GAMMA}) + nested CV"
     )
 
     param_grid = list(
@@ -395,13 +368,12 @@ def main() -> None:
     clusters_test_all = np.concatenate(all_test_clusters)
     labels = [0, 1, 2, 3]
 
-    print("\n=== Nested Test Summary (Single Global RF + Weekly Lags + Ordinal E[y]) ===")
+    print("\n=== Nested Test Summary (Single Global RF + Ordinal E[y] Thresholds) ===")
     print(f"Diminishing Returns Tree Cutoff: {diminished_returns}")
     print(f"Weighted Raw Test BAcc         : {nested_raw_test_bacc:.4f}")
     print(f"Weighted Tuned Test BAcc       : {nested_tuned_test_bacc:.4f}")
     print(f"Final Hyperparameters          : {final_params}")
     print(f"Fixed Gamma                    : {FIXED_GAMMA:.2f}")
-    print(f"Min Threshold Gap              : {MIN_THRESHOLD_GAP:.2f}")
     print(f"Final Ordinal Thresholds       : {np.round(final_thresholds, 3)}")
 
     print("\n--- Overall Test Confusion Matrix (Tuned Recall / Row-Normalized) ---")
@@ -466,7 +438,6 @@ def main() -> None:
             "n_estimators": diminished_returns,
             "random_state": random_state,
             "prob_gamma": FIXED_GAMMA,
-            "min_threshold_gap": MIN_THRESHOLD_GAP,
             "ordinal_thresholds": [round(float(x), 4) for x in final_thresholds],
             **final_params,
         },
