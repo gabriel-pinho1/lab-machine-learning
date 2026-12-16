@@ -14,7 +14,7 @@ from sklearn.model_selection import ParameterGrid
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
-FIXED_GAMMA = 0.75
+FIXED_GAMMA = 1
 MIN_THRESHOLD_GAP = 0.05
 
 
@@ -298,17 +298,17 @@ def main() -> None:
                 "kernel": ["rbf"],
                 "C": [0.1, 0.5, 1.0, 5.0, 10.0, 50.0],
                 "gamma": ["scale", 1e-3, 5e-3, 1e-2, 5e-2, 1e-1],
-                "class_weight": [None, "balanced"],
+                "class_weight": [None, ],
             },
             {
                 "kernel": ["linear"],
                 "C": [0.001, 0.01, 0.1, 1.0, 10.0],
-                "class_weight": [None, "balanced"],
+                "class_weight": [None, ],
             },
         ])
     )
 
-    val_years = [2013, 2016, 2018, 2019]
+    val_years = [2013, 2016, 2018, 2019, 2020]
     test_years = [2016, 2018, 2019]
     random_state = 42
 
@@ -488,3 +488,4 @@ def main() -> None:
 if __name__ == "__main__":
     main()
     # python train_SVM.py --data ../../data/classification_task2_train.csv --output ../best_model/model_SVM.pkl
+
