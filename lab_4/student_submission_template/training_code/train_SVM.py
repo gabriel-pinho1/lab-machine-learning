@@ -14,7 +14,7 @@ from sklearn.model_selection import ParameterGrid
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
-FIXED_GAMMA = 1
+FIXED_GAMMA = 1.0
 MIN_THRESHOLD_GAP = 0.05
 
 
@@ -149,12 +149,15 @@ def predict_ordinal(
     scores = _expected_ordinal_scores(y_probs, gamma=gamma)
     return np.digitize(scores, thresholds)
 
+ACC_BONUS = 0.20  # try 0.10, 0.20, 0.30
+
 
 def _search_best_thresholds(
     y_true: np.ndarray,
     scores_s: np.ndarray,
     candidate_grid: np.ndarray,
     min_gap: float = MIN_THRESHOLD_GAP,
+    acc_bonus: float = ACC_BONUS,
     batch_size: int = 512,
 ) -> np.ndarray:
     M = len(candidate_grid)
@@ -185,22 +188,23 @@ def _search_best_thresholds(
         ]
     triples = np.array(triples_list, dtype=np.int32)
 
-    best_score = -1.0
+    best_score = -np.inf
     best_t = np.array([candidate_grid[0], candidate_grid[M // 2], candidate_grid[-1]])
 
     for start in range(0, len(triples), batch_size):
         batch = triples[start : start + batch_size]
         preds = B[:, batch[:, 0]] + B[:, batch[:, 1]] + B[:, batch[:, 2]]
-        bacc_scores = sample_weights @ (preds == y_true[:, None])
+        correct = preds == y_true[:, None]
+        bacc_scores = sample_weights @ correct
+        acc_scores = np.mean(correct, axis=0)
+        obj_scores = bacc_scores + acc_bonus * acc_scores
 
-        idx = int(np.argmax(bacc_scores))
-        if bacc_scores[idx] > best_score:
-            best_score = float(bacc_scores[idx])
+        idx = int(np.argmax(obj_scores))
+        if obj_scores[idx] > best_score:
+            best_score = float(obj_scores[idx])
             best_t = candidate_grid[batch[idx]]
 
     return best_t
-
-
 def tune_ordinal_thresholds_grid(
     y_true: np.ndarray, y_probs: np.ndarray, gamma: float = FIXED_GAMMA
 ) -> np.ndarray:
