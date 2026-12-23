@@ -56,7 +56,7 @@ SEASON_NAMES = ("winter", "spring", "summer", "autumn")
 PARAM_GRID = {
     "class_weight": ["balanced", None],
     "criterion": ["gini", "log_loss"],
-    "min_samples_leaf": [15, 20, 25, 30, 35],
+    "min_samples_leaf": [3, 5, 10, 15, 20],
     "max_features": ["sqrt", 0.4],
     "max_depth": [None, 8],
 }
