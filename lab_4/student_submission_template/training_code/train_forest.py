@@ -890,3 +890,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+# python train_forest.py --data ../../data/classification_task2_train.csv --output ../best_model/model_forest.pkl
